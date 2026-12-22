@@ -8,7 +8,7 @@ Fetch Icon tries the cryptocurrency-icons collection for crypto and Financial Mo
 
 Quotes refresh every 60 seconds and after wake. Click a price to see its source timestamp. Failed refreshes retain the last price with an exclamation mark. Prices use Yahoo Finance's unofficial chart endpoint, which may change or throttle requests. Stocks may have delayed quotes and show the most recent regular-market quote outside trading hours. The quote currency is supplied by Yahoo; crypto uses USD.
 
-Open at login is optional and uses macOS ServiceManagement. Install the app in `/Applications` before enabling it.
+Open at login is optional and uses macOS ServiceManagement (`SMAppService.mainApp`). Move `TickerBar.app` into `/Applications` before enabling it.
 
 ## Build
 
@@ -17,25 +17,24 @@ Open at login is optional and uses macOS ServiceManagement. Install the app in `
 open dist/TickerBar.app
 ```
 
-By default `build-app.sh` creates a locally ad-hoc signed app (`SIGN_IDENTITY=-`). To build a `.pkg` installer that installs `TickerBar.app` into `/Applications`:
+By default `build-app.sh` creates a locally ad-hoc signed app (`SIGN_IDENTITY=-`). To build a drag-to-Applications `.dmg`:
 
 ```sh
-./build-pkg.sh
+./build-dmg.sh
 ```
 
 Tests: `swift test`.
 
 ## Signed & Notarized Release
 
-To distribute outside the Mac App Store without Gatekeeper warnings:
+To distribute outside the Mac App Store without Gatekeeper warnings (requires only a `Developer ID Application` certificate):
 
 ```sh
-VERSION=1.0 SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)" NOTARY_PROFILE="tickerbar-notary" ./build-pkg.sh
+VERSION=1.0 SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE="tickerbar-notary" ./build-dmg.sh
 ```
 
-- `Developer ID Application` signs the `.app` with Hardened Runtime and a secure timestamp.
-- `Developer ID Installer` signs the `.pkg` installer.
-- `NOTARY_PROFILE` submits the `.pkg` to Apple's notary service via `xcrun notarytool` and staples the ticket.
+- `Developer ID Application` signs both `TickerBar.app` (with Hardened Runtime and a secure timestamp) and the `.dmg`.
+- `NOTARY_PROFILE` submits the `.dmg` to Apple's notary service via `xcrun notarytool` and staples the ticket.
 
 Create a notary profile once with:
 

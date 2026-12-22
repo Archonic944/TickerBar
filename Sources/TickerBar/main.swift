@@ -57,7 +57,13 @@ func priceText(_ quote: Quote) -> String {
     @Published var fetchingIcons: Set<UUID> = []
     @Published var refreshing = false
     @Published var login = SMAppService.mainApp.status == .enabled
+    @Published var loginRequiresApproval = SMAppService.mainApp.status == .requiresApproval
     @Published var loginError: String?
+    var isInApplicationsFolder: Bool {
+        let path = Bundle.main.bundleURL.standardizedFileURL.path
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        return path.hasPrefix("/Applications/") || path.hasPrefix(userApps + "/")
+    }
     var statusItem: NSStatusItem?
     var barView: MenuBarView?
     var timer: Timer?
@@ -68,9 +74,21 @@ func priceText(_ quote: Quote) -> String {
         rebuild()
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in await self?.refresh() } }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
         Task { await refresh() }
     }
     @objc func wake() { Task { await refresh() } }
+    @objc func appDidBecomeActive() { refreshLoginStatus() }
+    func refreshLoginStatus() {
+        let status = SMAppService.mainApp.status
+        login = status == .enabled
+        loginRequiresApproval = status == .requiresApproval
+        if status == .requiresApproval {
+            loginError = "Allow TickerBar in System Settings → Login Items."
+        } else if status == .enabled || status == .notRegistered {
+            loginError = nil
+        }
+    }
     func save() {
         if let data = try? JSONEncoder().encode(assets) { UserDefaults.standard.set(data, forKey: "assets") }
         rebuild()
@@ -199,9 +217,14 @@ func priceText(_ quote: Quote) -> String {
     func setLogin(_ enabled: Bool) {
         do {
             if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            login = SMAppService.mainApp.status == .enabled
-            loginError = SMAppService.mainApp.status == .requiresApproval ? "Allow TickerBar in System Settings → Login Items." : nil
-        } catch { loginError = error.localizedDescription }
+            refreshLoginStatus()
+        } catch {
+            refreshLoginStatus()
+            loginError = error.localizedDescription
+        }
+    }
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 }
 
@@ -268,8 +291,17 @@ struct SettingsView: View {
                 Button("Add", action: add).disabled(symbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             Divider()
-            Toggle("Open at login", isOn: Binding(get: { store.login }, set: store.setLogin))
-            if let error = store.loginError { Text(error).font(.caption).foregroundStyle(.secondary) }
+            HStack(spacing: 12) {
+                Toggle("Open at login", isOn: Binding(get: { store.login }, set: store.setLogin))
+                if store.loginRequiresApproval {
+                    Button("Open Login Items…") { store.openLoginItemsSettings() }.controlSize(.small)
+                }
+            }
+            if let error = store.loginError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            } else if !store.isInApplicationsFolder {
+                Text("Move TickerBar to Applications so Open at login stays working.").font(.caption).foregroundStyle(.secondary)
+            }
             Text("Refreshes every minute · Yahoo Finance · Stock quotes may be delayed")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(22).frame(width: 610, height: 510)
@@ -286,6 +318,7 @@ struct SettingsView: View {
         store.showSettings = { [weak self] in self?.openSettings() }
     }
     func openSettings() {
+        store.refreshLoginStatus()
         if window == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 510), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "TickerBar Settings"
