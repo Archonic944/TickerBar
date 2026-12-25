@@ -125,6 +125,18 @@ final class MenuBarView: NSView {
     private(set) var currentIndex = 0
     var currentEntry: BarEntry? { entries.indices.contains(currentIndex) ? entries[currentIndex] : nil }
     var onCurrentChange: ((BarEntry) -> Void)?
+    var rotationInterval: TimeInterval = Transition.rotationInterval {
+        didSet {
+            let clamped = max(1, rotationInterval)
+            if clamped != rotationInterval {
+                rotationInterval = clamped
+                return
+            }
+            if rotationInterval != oldValue {
+                resetRotationTimer()
+            }
+        }
+    }
 
     // Reserve only the widest single entry; NSStatusItem already adds standard horizontal margins around item.length.
     var requiredWidth: CGFloat { entries.map(\.width).max() ?? 0 }
@@ -411,10 +423,10 @@ final class MenuBarView: NSView {
         let shouldRotate = window != nil && entries.count > 1
         if shouldRotate {
             guard rotationTimer == nil else { return }
-            let timer = Timer(timeInterval: Transition.rotationInterval, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: rotationInterval, repeats: true) { [weak self] _ in
                 self?.advance(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             }
-            timer.tolerance = 0.08
+            timer.tolerance = min(0.08, rotationInterval * 0.05)
             RunLoop.main.add(timer, forMode: .common)
             rotationTimer = timer
         } else {

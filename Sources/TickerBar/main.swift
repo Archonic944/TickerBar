@@ -35,27 +35,40 @@ func decodeQuote(_ data: Data) throws -> Quote {
           quote.regularMarketPrice.isFinite, quote.regularMarketPrice > 0 else { throw QuoteError.unavailable }
     return quote
 }
-func priceText(_ quote: Quote) -> String {
+func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
+    let digits = min(6, max(2, significantDigits))
     let formatter = NumberFormatter()
     formatter.numberStyle = .decimal
     formatter.locale = Locale(identifier: "en_US")
     formatter.usesSignificantDigits = true
-    formatter.minimumSignificantDigits = 3
-    formatter.maximumSignificantDigits = 3
+    formatter.minimumSignificantDigits = digits
+    formatter.maximumSignificantDigits = digits
     var value = quote.regularMarketPrice
     let suffixes = ["", "K", "M", "B", "T"]
     var unit = 0
-    while value >= 999.5 && unit < suffixes.count - 1 { value /= 1000; unit += 1 }
+    let scaleThreshold = 1000.0 - 0.5 * pow(10.0, 3.0 - Double(digits))
+    while value >= scaleThreshold && unit < suffixes.count - 1 { value /= 1000; unit += 1 }
     return (formatter.string(from: NSNumber(value: value)) ?? "—") + suffixes[unit]
 }
 
+func intervalLabel(_ seconds: TimeInterval) -> String {
+    let total = Int(seconds.rounded())
+    if total >= 60, total % 60 == 0 { return "\(total / 60)m" }
+    return "\(total)s"
+}
+
 @MainActor final class Store: ObservableObject {
+    static let rotationOptions: [TimeInterval] = [1, 2, 3, 5, 10, 15, 30]
+    static let refreshOptions: [TimeInterval] = [10, 15, 30, 60, 120, 300, 900]
     @Published var assets: [Asset] = []
     @Published var quotes: [UUID: Quote] = [:]
     @Published var errors: [UUID: String] = [:]
     @Published var iconMessage: [UUID: String] = [:]
     @Published var fetchingIcons: Set<UUID> = []
     @Published var refreshing = false
+    @Published var significantDigits: Int
+    @Published var rotationInterval: TimeInterval
+    @Published var refreshInterval: TimeInterval
     @Published var login = SMAppService.mainApp.status == .enabled
     @Published var loginRequiresApproval = SMAppService.mainApp.status == .requiresApproval
     @Published var loginError: String?
@@ -69,6 +82,13 @@ func priceText(_ quote: Quote) -> String {
     var timer: Timer?
     var showSettings: (() -> Void)?
     init() {
+        let savedDigits = UserDefaults.standard.integer(forKey: "significantDigits")
+        significantDigits = (2...6).contains(savedDigits) ? savedDigits : 3
+        let savedRotation = UserDefaults.standard.double(forKey: "rotationInterval")
+        rotationInterval = Self.rotationOptions.contains(savedRotation) ? savedRotation : MenuBarView.Transition.rotationInterval
+        let savedRefresh = UserDefaults.standard.double(forKey: "refreshInterval")
+        refreshInterval = Self.refreshOptions.contains(savedRefresh) ? savedRefresh : 60
+
         let initialLaunch: Bool
         if let data = UserDefaults.standard.data(forKey: "assets"), let saved = try? JSONDecoder().decode([Asset].self, from: data), !saved.isEmpty {
             assets = saved
@@ -78,13 +98,44 @@ func priceText(_ quote: Quote) -> String {
             initialLaunch = true
         }
         rebuild()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in await self?.refresh() } }
+        scheduleRefreshTimer()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
         Task { await refresh() }
         if initialLaunch, let first = assets.first {
             Task { await fetchIcon(first, silent: true) }
         }
+    }
+    func scheduleRefreshTimer() {
+        timer?.invalidate()
+        let nextTimer = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refresh() }
+        }
+        nextTimer.tolerance = min(5, refreshInterval * 0.1)
+        RunLoop.main.add(nextTimer, forMode: .common)
+        timer = nextTimer
+    }
+    func setSignificantDigits(_ value: Int) {
+        let clamped = min(6, max(2, value))
+        guard clamped != significantDigits else { return }
+        significantDigits = clamped
+        UserDefaults.standard.set(clamped, forKey: "significantDigits")
+        rebuild()
+    }
+    func setRotationInterval(_ value: TimeInterval) {
+        guard Self.rotationOptions.contains(value), value != rotationInterval else { return }
+        rotationInterval = value
+        UserDefaults.standard.set(value, forKey: "rotationInterval")
+        rebuild()
+    }
+    func setRefreshInterval(_ value: TimeInterval) {
+        guard Self.refreshOptions.contains(value), value != refreshInterval else { return }
+        refreshInterval = value
+        UserDefaults.standard.set(value, forKey: "refreshInterval")
+        scheduleRefreshTimer()
+    }
+    func formattedPrice(for id: UUID) -> String {
+        quotes[id].map { priceText($0, significantDigits: significantDigits) } ?? "…"
     }
     @objc func wake() { Task { await refresh() } }
     @objc func appDidBecomeActive() { refreshLoginStatus() }
@@ -131,8 +182,9 @@ func priceText(_ quote: Quote) -> String {
             self?.statusItem?.button?.setAccessibilityLabel("\(entry.asset.symbol) \(entry.price)")
             self?.statusItem?.button?.toolTip = "\(entry.asset.query) · Yahoo Finance"
         }
+        view.rotationInterval = rotationInterval
         view.entries = assets.map { asset in
-            BarEntry(asset: asset, price: quotes[asset.id].map(priceText) ?? "…", failed: errors[asset.id] != nil)
+            BarEntry(asset: asset, price: formattedPrice(for: asset.id), failed: errors[asset.id] != nil)
         }
         let width = view.requiredWidth
         if item.length != width { item.length = width }
@@ -142,7 +194,7 @@ func priceText(_ quote: Quote) -> String {
         if view.frame != targetFrame { view.frame = targetFrame }
         let menu = NSMenu()
         for asset in assets {
-            menu.addItem(withTitle: "\(asset.query) · \(quotes[asset.id].map(priceText) ?? "…")", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "\(asset.query) · \(formattedPrice(for: asset.id))", action: nil, keyEquivalent: "")
             if let quote = quotes[asset.id] {
                 menu.addItem(withTitle: "Quote: \(Date(timeIntervalSince1970: quote.regularMarketTime).formatted(date: .abbreviated, time: .standard))", action: nil, keyEquivalent: "")
             }
@@ -269,7 +321,7 @@ struct SettingsView: View {
                                 Text(asset.symbol).font(.headline)
                                 Text(asset.crypto ? "Crypto · USD" : "Stock").foregroundStyle(.secondary)
                                 Spacer()
-                                Text(store.quotes[asset.id].map(priceText) ?? "…").monospacedDigit()
+                                Text(store.formattedPrice(for: asset.id)).monospacedDigit()
                                 Button { store.remove(asset.id) } label: { Image(systemName: "minus.circle") }
                                     .buttonStyle(.borderless).help("Remove \(asset.symbol)").disabled(store.assets.count == 1)
                             }
@@ -307,6 +359,33 @@ struct SettingsView: View {
                 Button("Add", action: add).disabled(symbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             Divider()
+            HStack(spacing: 16) {
+                HStack(spacing: 8) {
+                    Text("Sig figs")
+                    Button("−") { store.setSignificantDigits(store.significantDigits - 1) }
+                        .disabled(store.significantDigits <= 2).help("Fewer significant figures")
+                    Text("\(store.significantDigits)").monospacedDigit().frame(width: 18)
+                    Button("+") { store.setSignificantDigits(store.significantDigits + 1) }
+                        .disabled(store.significantDigits >= 6).help("More significant figures")
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Text("Cycle")
+                    Picker("Cycle", selection: Binding(get: { store.rotationInterval }, set: store.setRotationInterval)) {
+                        ForEach(Store.rotationOptions, id: \.self) { seconds in
+                            Text(intervalLabel(seconds)).tag(seconds)
+                        }
+                    }.labelsHidden().frame(width: 72)
+                }
+                HStack(spacing: 6) {
+                    Text("Refresh")
+                    Picker("Refresh", selection: Binding(get: { store.refreshInterval }, set: store.setRefreshInterval)) {
+                        ForEach(Store.refreshOptions, id: \.self) { seconds in
+                            Text(intervalLabel(seconds)).tag(seconds)
+                        }
+                    }.labelsHidden().frame(width: 72)
+                }
+            }
             HStack(spacing: 12) {
                 Toggle("Open at login", isOn: Binding(get: { store.login }, set: store.setLogin))
                 if store.loginRequiresApproval {
@@ -318,9 +397,9 @@ struct SettingsView: View {
             } else if !store.isInApplicationsFolder {
                 Text("Move TickerBar to Applications so Open at login stays working.").font(.caption).foregroundStyle(.secondary)
             }
-            Text("Refreshes every minute · Yahoo Finance · Stock quotes may be delayed")
+            Text("Yahoo Finance · Stock quotes may be delayed")
                 .font(.caption).foregroundStyle(.secondary)
-        }.padding(22).frame(width: 610, height: 510)
+        }.padding(22).frame(width: 610, height: 540)
     }
     func add() { store.add(symbol: symbol, crypto: crypto); symbol = "" }
 }
@@ -336,7 +415,7 @@ struct SettingsView: View {
     func openSettings() {
         store.refreshLoginStatus()
         if window == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 510), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 540), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "TickerBar Settings"
             window.contentView = NSHostingView(rootView: SettingsView(store: store))
             window.isReleasedWhenClosed = false

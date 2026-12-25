@@ -95,6 +95,27 @@ final class QuoteTests: XCTestCase {
             XCTAssertEqual(priceText(Quote(regularMarketPrice: value, currency: "USD", regularMarketTime: 0)), expected)
         }
     }
+
+    func testConfigurableSignificantFigures() {
+        let btc = Quote(regularMarketPrice: 46512.34, currency: "USD", regularMarketTime: 0)
+        XCTAssertEqual(priceText(btc, significantDigits: 2), "47K")
+        XCTAssertEqual(priceText(btc, significantDigits: 3), "46.5K")
+        XCTAssertEqual(priceText(btc, significantDigits: 4), "46.51K")
+        XCTAssertEqual(priceText(btc, significantDigits: 5), "46.512K")
+        XCTAssertEqual(priceText(btc, significantDigits: 6), "46.5123K")
+
+        let boundary = Quote(regularMarketPrice: 999.6, currency: "USD", regularMarketTime: 0)
+        XCTAssertEqual(priceText(boundary, significantDigits: 3), "1.00K")
+        XCTAssertEqual(priceText(boundary, significantDigits: 4), "999.6")
+        XCTAssertEqual(priceText(Quote(regularMarketPrice: 999.96, currency: "USD", regularMarketTime: 0), significantDigits: 4), "1.000K")
+    }
+
+    func testIntervalLabels() {
+        XCTAssertEqual(intervalLabel(3), "3s")
+        XCTAssertEqual(intervalLabel(30), "30s")
+        XCTAssertEqual(intervalLabel(60), "1m")
+        XCTAssertEqual(intervalLabel(300), "5m")
+    }
     @MainActor func testInPlaceDissolveUsesScaleWithoutVerticalMovement() throws {
         let view = MenuBarView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
         let first = Asset(symbol: "XMR")
