@@ -121,6 +121,19 @@ final class QuoteTests: XCTestCase {
         XCTAssertEqual(intervalLabel(300), "5m")
         XCTAssertEqual(intervalLabel(3600), "1h")
     }
+
+    func testChangePercentDecodingAndFormatting() throws {
+        let withDirect = Data(#"{"chart":{"result":[{"meta":{"regularMarketPrice":389.81,"currency":"USD","regularMarketTime":1792690320,"regularMarketChangePercent":4.50706,"chartPreviousClose":384.99}}]}}"#.utf8)
+        let q1 = try decodeQuote(withDirect)
+        XCTAssertEqual(try XCTUnwrap(q1.changePercent), 4.50706, accuracy: 0.0001)
+        XCTAssertEqual(changePercentText(try XCTUnwrap(q1.changePercent)), "+4.5%")
+
+        let withFallback = Data(#"{"chart":{"result":[{"meta":{"regularMarketPrice":95.0,"currency":"USD","regularMarketTime":1792690320,"chartPreviousClose":100.0}}]}}"#.utf8)
+        let q2 = try decodeQuote(withFallback)
+        XCTAssertEqual(try XCTUnwrap(q2.changePercent), -5.0, accuracy: 0.0001)
+        XCTAssertEqual(changePercentText(try XCTUnwrap(q2.changePercent)), "-5.0%")
+        XCTAssertEqual(changePercentText(-0.02), "0.0%")
+    }
     @MainActor func testInPlaceDissolveUsesScaleWithoutVerticalMovement() throws {
         let view = MenuBarView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
         let first = Asset(symbol: "XMR")

@@ -11,16 +11,19 @@ struct BarEntry: Hashable {
 
     let asset: Asset
     let price: String
+    let changePercent: Double?
     let failed: Bool
     let image: NSImage?
     let imageSize: NSSize
     let width: CGFloat
 
     var text: String { (asset.icon == nil ? "\(asset.symbol) " : "") + price + (failed ? " !" : "") }
+    var changeText: String? { changePercent.map(changePercentText) }
 
-    init(asset: Asset, price: String, failed: Bool) {
+    init(asset: Asset, price: String, failed: Bool, changePercent: Double? = nil) {
         self.asset = asset
         self.price = price
+        self.changePercent = changePercent
         self.failed = failed
 
         let resolvedImage: NSImage?
@@ -49,17 +52,19 @@ struct BarEntry: Hashable {
         }
 
         let label = (asset.icon == nil ? "\(asset.symbol) " : "") + price + (failed ? " !" : "")
-        let textWidth = (label as NSString).size(withAttributes: [.font: MenuBarView.font]).width
+        let fullLabel = changePercent.map { "\(label) \(changePercentText($0))" } ?? label
+        let textWidth = (fullLabel as NSString).size(withAttributes: [.font: MenuBarView.font]).width
         self.width = ceil(textWidth) + (resolvedImage == nil ? 0 : self.imageSize.width + Self.iconSpacing)
     }
 
     static func == (lhs: BarEntry, rhs: BarEntry) -> Bool {
-        lhs.asset == rhs.asset && lhs.price == rhs.price && lhs.failed == rhs.failed
+        lhs.asset == rhs.asset && lhs.price == rhs.price && lhs.changePercent == rhs.changePercent && lhs.failed == rhs.failed
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(asset)
         hasher.combine(price)
+        hasher.combine(changePercent)
         hasher.combine(failed)
     }
 }
@@ -502,10 +507,25 @@ final class MenuBarView: NSView {
             let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: color]
             let text = entry.text as NSString
             let textSize = text.size(withAttributes: attributes)
-            text.draw(
-                at: NSPoint(x: snap(x), y: snap((env.size.height - textSize.height) / 2)),
-                withAttributes: attributes
-            )
+            let textY = snap((env.size.height - textSize.height) / 2)
+            text.draw(at: NSPoint(x: snap(x), y: textY), withAttributes: attributes)
+            if let changeText = entry.changeText, let pct = entry.changePercent {
+                let changeColor: NSColor
+                if env.highlighted {
+                    changeColor = color
+                } else if pct >= 0.05 {
+                    changeColor = .systemGreen
+                } else if pct <= -0.05 {
+                    changeColor = .systemRed
+                } else {
+                    changeColor = .secondaryLabelColor
+                }
+                let changeString = (" " + changeText) as NSString
+                changeString.draw(
+                    at: NSPoint(x: snap(x + textSize.width), y: textY),
+                    withAttributes: [.font: Self.font, .foregroundColor: changeColor]
+                )
+            }
         }
 
         guard let image = cgContext.makeImage() else { return nil }

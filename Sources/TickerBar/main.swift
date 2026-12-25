@@ -18,6 +18,30 @@ struct Quote: Decodable {
     let regularMarketPrice: Double
     let currency: String
     let regularMarketTime: Double
+    let regularMarketChangePercent: Double?
+    let chartPreviousClose: Double?
+
+    init(
+        regularMarketPrice: Double,
+        currency: String,
+        regularMarketTime: Double,
+        regularMarketChangePercent: Double? = nil,
+        chartPreviousClose: Double? = nil
+    ) {
+        self.regularMarketPrice = regularMarketPrice
+        self.currency = currency
+        self.regularMarketTime = regularMarketTime
+        self.regularMarketChangePercent = regularMarketChangePercent
+        self.chartPreviousClose = chartPreviousClose
+    }
+
+    var changePercent: Double? {
+        if let pct = regularMarketChangePercent, pct.isFinite { return pct }
+        if let prev = chartPreviousClose, prev.isFinite, prev > 0 {
+            return ((regularMarketPrice - prev) / prev) * 100
+        }
+        return nil
+    }
 }
 struct ChartResponse: Decodable {
     struct Chart: Decodable {
@@ -51,6 +75,12 @@ func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
     return (formatter.string(from: NSNumber(value: value)) ?? "—") + suffixes[unit]
 }
 
+func changePercentText(_ percent: Double) -> String {
+    guard percent.isFinite else { return "0.0%" }
+    if abs(percent) < 0.05 { return "0.0%" }
+    return String(format: "%+.1f%%", percent)
+}
+
 func intervalLabel(_ seconds: TimeInterval) -> String {
     if seconds >= 3600, seconds.truncatingRemainder(dividingBy: 3600) == 0 { return "\(Int(seconds / 3600))h" }
     if seconds >= 60, seconds.truncatingRemainder(dividingBy: 60) == 0 { return "\(Int(seconds / 60))m" }
@@ -70,6 +100,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
     @Published var significantDigits: Int
     @Published var rotationInterval: TimeInterval
     @Published var refreshInterval: TimeInterval
+    @Published var showPercentChange: Bool
     @Published var login = SMAppService.mainApp.status == .enabled
     @Published var loginRequiresApproval = SMAppService.mainApp.status == .requiresApproval
     @Published var loginError: String?
@@ -89,6 +120,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         rotationInterval = Self.rotationOptions.contains(savedRotation) ? savedRotation : MenuBarView.Transition.rotationInterval
         let savedRefresh = UserDefaults.standard.double(forKey: "refreshInterval")
         refreshInterval = Self.refreshOptions.contains(savedRefresh) ? savedRefresh : 60
+        showPercentChange = UserDefaults.standard.bool(forKey: "showPercentChange")
 
         let initialLaunch: Bool
         if let data = UserDefaults.standard.data(forKey: "assets"), let saved = try? JSONDecoder().decode([Asset].self, from: data), !saved.isEmpty {
@@ -135,8 +167,14 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         UserDefaults.standard.set(value, forKey: "refreshInterval")
         scheduleRefreshTimer()
     }
-    func resetAllSettings() {
-        for key in ["assets", "significantDigits", "rotationInterval", "refreshInterval"] {
+    func setShowPercentChange(_ enabled: Bool) {
+        guard enabled != showPercentChange else { return }
+        showPercentChange = enabled
+        UserDefaults.standard.set(enabled, forKey: "showPercentChange")
+        rebuild()
+    }
+    func resetSettings() {
+        for key in ["significantDigits", "rotationInterval", "refreshInterval", "showPercentChange"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
@@ -146,13 +184,18 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         significantDigits = 3
         rotationInterval = MenuBarView.Transition.rotationInterval
         refreshInterval = 60
+        showPercentChange = false
+        rebuild()
+        scheduleRefreshTimer()
+    }
+    func clearAllTickers() {
+        UserDefaults.standard.removeObject(forKey: "assets")
         quotes.removeAll()
         errors.removeAll()
         iconMessage.removeAll()
         let defaultAsset = Asset()
         assets = [defaultAsset]
         rebuild()
-        scheduleRefreshTimer()
         Task { await refresh() }
         Task { await fetchIcon(defaultAsset, silent: true) }
     }
@@ -206,7 +249,12 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         }
         view.rotationInterval = rotationInterval
         view.entries = assets.map { asset in
-            BarEntry(asset: asset, price: formattedPrice(for: asset.id), failed: errors[asset.id] != nil)
+            BarEntry(
+                asset: asset,
+                price: formattedPrice(for: asset.id),
+                failed: errors[asset.id] != nil,
+                changePercent: showPercentChange ? quotes[asset.id]?.changePercent : nil
+            )
         }
         let width = view.requiredWidth
         if item.length != width { item.length = width }
@@ -216,7 +264,8 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         if view.frame != targetFrame { view.frame = targetFrame }
         let menu = NSMenu()
         for asset in assets {
-            menu.addItem(withTitle: "\(asset.query) · \(formattedPrice(for: asset.id))", action: nil, keyEquivalent: "")
+            let changeSuffix = showPercentChange ? (quotes[asset.id]?.changePercent.map { " (\(changePercentText($0)))" } ?? "") : ""
+            menu.addItem(withTitle: "\(asset.query) · \(formattedPrice(for: asset.id))\(changeSuffix)", action: nil, keyEquivalent: "")
             if let quote = quotes[asset.id] {
                 menu.addItem(withTitle: "Quote: \(Date(timeIntervalSince1970: quote.regularMarketTime).formatted(date: .abbreviated, time: .standard))", action: nil, keyEquivalent: "")
             }
@@ -323,6 +372,7 @@ struct SettingsView: View {
     @State var symbol = ""
     @State var crypto = true
     @State var confirmReset = false
+    @State var confirmClearTickers = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -410,12 +460,14 @@ struct SettingsView: View {
                 }
             }
             HStack(spacing: 12) {
+                Toggle("Show % change", isOn: Binding(get: { store.showPercentChange }, set: store.setShowPercentChange))
                 Toggle("Open at login", isOn: Binding(get: { store.login }, set: store.setLogin))
                 if store.loginRequiresApproval {
                     Button("Open Login Items…") { store.openLoginItemsSettings() }.controlSize(.small)
                 }
                 Spacer()
-                Button("Reset") { confirmReset = true }
+                Button("Reset Settings") { confirmReset = true }
+                Button("Clear All Tickers") { confirmClearTickers = true }
             }
             if let error = store.loginError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
@@ -425,11 +477,17 @@ struct SettingsView: View {
             Text("Yahoo Finance · Stock quotes may be delayed")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(22).frame(width: 610, height: 540)
-            .alert("Reset all settings?", isPresented: $confirmReset) {
+            .alert("Reset settings?", isPresented: $confirmReset) {
                 Button("Cancel", role: .cancel) {}
-                Button("Reset", role: .destructive) { store.resetAllSettings() }
+                Button("Reset", role: .destructive) { store.resetSettings() }
             } message: {
-                Text("This restores the default ticker, sig figs, cycle speed, refresh speed, and login setting.")
+                Text("This restores default sig figs, cycle speed, refresh speed, % change, and login setting. Your tickers will not be removed.")
+            }
+            .alert("Clear all tickers?", isPresented: $confirmClearTickers) {
+                Button("Cancel", role: .cancel) {}
+                Button("Clear All", role: .destructive) { store.clearAllTickers() }
+            } message: {
+                Text("This removes all saved tickers and restores the default XMR ticker.")
             }
     }
     func add() { store.add(symbol: symbol, crypto: crypto); symbol = "" }
