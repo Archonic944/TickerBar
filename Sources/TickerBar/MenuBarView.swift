@@ -127,7 +127,7 @@ final class MenuBarView: NSView {
     var onCurrentChange: ((BarEntry) -> Void)?
     var rotationInterval: TimeInterval = Transition.rotationInterval {
         didSet {
-            let clamped = max(1, rotationInterval)
+            let clamped = max(0.5, rotationInterval)
             if clamped != rotationInterval {
                 rotationInterval = clamped
                 return

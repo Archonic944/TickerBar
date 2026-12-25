@@ -36,7 +36,7 @@ func decodeQuote(_ data: Data) throws -> Quote {
     return quote
 }
 func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
-    let digits = min(6, max(2, significantDigits))
+    let digits = max(1, significantDigits)
     let formatter = NumberFormatter()
     formatter.numberStyle = .decimal
     formatter.locale = Locale(identifier: "en_US")
@@ -52,14 +52,15 @@ func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
 }
 
 func intervalLabel(_ seconds: TimeInterval) -> String {
-    let total = Int(seconds.rounded())
-    if total >= 60, total % 60 == 0 { return "\(total / 60)m" }
-    return "\(total)s"
+    if seconds >= 3600, seconds.truncatingRemainder(dividingBy: 3600) == 0 { return "\(Int(seconds / 3600))h" }
+    if seconds >= 60, seconds.truncatingRemainder(dividingBy: 60) == 0 { return "\(Int(seconds / 60))m" }
+    if seconds.truncatingRemainder(dividingBy: 1) == 0 { return "\(Int(seconds))s" }
+    return String(format: "%gs", seconds)
 }
 
 @MainActor final class Store: ObservableObject {
-    static let rotationOptions: [TimeInterval] = [1, 2, 3, 5, 10, 15, 30]
-    static let refreshOptions: [TimeInterval] = [10, 15, 30, 60, 120, 300, 900]
+    static let rotationOptions: [TimeInterval] = [0.5, 1, 1.5, 2, 3, 5, 10, 15, 30, 60]
+    static let refreshOptions: [TimeInterval] = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 900, 1800, 3600]
     @Published var assets: [Asset] = []
     @Published var quotes: [UUID: Quote] = [:]
     @Published var errors: [UUID: String] = [:]
@@ -83,7 +84,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
     var showSettings: (() -> Void)?
     init() {
         let savedDigits = UserDefaults.standard.integer(forKey: "significantDigits")
-        significantDigits = (2...6).contains(savedDigits) ? savedDigits : 3
+        significantDigits = savedDigits >= 1 ? savedDigits : 3
         let savedRotation = UserDefaults.standard.double(forKey: "rotationInterval")
         rotationInterval = Self.rotationOptions.contains(savedRotation) ? savedRotation : MenuBarView.Transition.rotationInterval
         let savedRefresh = UserDefaults.standard.double(forKey: "refreshInterval")
@@ -116,7 +117,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         timer = nextTimer
     }
     func setSignificantDigits(_ value: Int) {
-        let clamped = min(6, max(2, value))
+        let clamped = max(1, value)
         guard clamped != significantDigits else { return }
         significantDigits = clamped
         UserDefaults.standard.set(clamped, forKey: "significantDigits")
@@ -133,6 +134,27 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         refreshInterval = value
         UserDefaults.standard.set(value, forKey: "refreshInterval")
         scheduleRefreshTimer()
+    }
+    func resetAllSettings() {
+        for key in ["assets", "significantDigits", "rotationInterval", "refreshInterval"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+            try? SMAppService.mainApp.unregister()
+        }
+        refreshLoginStatus()
+        significantDigits = 3
+        rotationInterval = MenuBarView.Transition.rotationInterval
+        refreshInterval = 60
+        quotes.removeAll()
+        errors.removeAll()
+        iconMessage.removeAll()
+        let defaultAsset = Asset()
+        assets = [defaultAsset]
+        rebuild()
+        scheduleRefreshTimer()
+        Task { await refresh() }
+        Task { await fetchIcon(defaultAsset, silent: true) }
     }
     func formattedPrice(for id: UUID) -> String {
         quotes[id].map { priceText($0, significantDigits: significantDigits) } ?? "…"
@@ -300,6 +322,7 @@ struct SettingsView: View {
     @ObservedObject var store: Store
     @State var symbol = ""
     @State var crypto = true
+    @State var confirmReset = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -363,10 +386,10 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("Sig figs")
                     Button("−") { store.setSignificantDigits(store.significantDigits - 1) }
-                        .disabled(store.significantDigits <= 2).help("Fewer significant figures")
-                    Text("\(store.significantDigits)").monospacedDigit().frame(width: 18)
+                        .disabled(store.significantDigits <= 1).help("Fewer significant figures")
+                    Text("\(store.significantDigits)").monospacedDigit().frame(minWidth: 22)
                     Button("+") { store.setSignificantDigits(store.significantDigits + 1) }
-                        .disabled(store.significantDigits >= 6).help("More significant figures")
+                        .help("More significant figures")
                 }
                 Spacer()
                 HStack(spacing: 6) {
@@ -375,7 +398,7 @@ struct SettingsView: View {
                         ForEach(Store.rotationOptions, id: \.self) { seconds in
                             Text(intervalLabel(seconds)).tag(seconds)
                         }
-                    }.labelsHidden().frame(width: 72)
+                    }.labelsHidden().frame(width: 76)
                 }
                 HStack(spacing: 6) {
                     Text("Refresh")
@@ -383,7 +406,7 @@ struct SettingsView: View {
                         ForEach(Store.refreshOptions, id: \.self) { seconds in
                             Text(intervalLabel(seconds)).tag(seconds)
                         }
-                    }.labelsHidden().frame(width: 72)
+                    }.labelsHidden().frame(width: 76)
                 }
             }
             HStack(spacing: 12) {
@@ -391,6 +414,8 @@ struct SettingsView: View {
                 if store.loginRequiresApproval {
                     Button("Open Login Items…") { store.openLoginItemsSettings() }.controlSize(.small)
                 }
+                Spacer()
+                Button("Reset") { confirmReset = true }
             }
             if let error = store.loginError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
@@ -400,6 +425,12 @@ struct SettingsView: View {
             Text("Yahoo Finance · Stock quotes may be delayed")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(22).frame(width: 610, height: 540)
+            .alert("Reset all settings?", isPresented: $confirmReset) {
+                Button("Cancel", role: .cancel) {}
+                Button("Reset", role: .destructive) { store.resetAllSettings() }
+            } message: {
+                Text("This restores the default ticker, sig figs, cycle speed, refresh speed, and login setting.")
+            }
     }
     func add() { store.add(symbol: symbol, crypto: crypto); symbol = "" }
 }
