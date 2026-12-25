@@ -134,6 +134,12 @@ final class QuoteTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(q2.changePercent(for: .oneDay)), -5.0, accuracy: 0.0001)
         XCTAssertEqual(changePercentText(try XCTUnwrap(q2.changePercent(for: .oneDay))), "-5.0%")
         XCTAssertEqual(changePercentText(-0.02), "0.0%")
+        XCTAssertEqual(changePercentText(1087.4), "+1087%")
+        XCTAssertEqual(changePercentText(269954.0), "+270K%")
+
+        let intraday = Data(#"{"chart":{"result":[{"meta":{"regularMarketPrice":110.0,"currency":"USD","regularMarketTime":10000},"timestamp":[6000,6400,9100,10000],"indicators":{"quote":[{"close":[90.0,100.0,105.0,110.0]}]}}]}}"#.utf8)
+        let qHour = try decodeQuote(intraday, range: .oneHour)
+        XCTAssertEqual(try XCTUnwrap(qHour.changePercent(for: .oneHour)), 10.0, accuracy: 0.001)
     }
     @MainActor func testInPlaceDissolveUsesScaleWithoutVerticalMovement() throws {
         let view = MenuBarView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))

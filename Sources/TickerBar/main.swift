@@ -15,6 +15,9 @@ struct Asset: Codable, Identifiable, Hashable {
     var query: String { crypto ? "\(symbol)-USD" : symbol }
 }
 enum ChangeRange: String, CaseIterable, Identifiable {
+    case fifteenMinutes = "15m"
+    case oneHour = "1h"
+    case fourHours = "4h"
     case oneDay = "1d"
     case fiveDays = "5d"
     case oneMonth = "1mo"
@@ -22,11 +25,17 @@ enum ChangeRange: String, CaseIterable, Identifiable {
     case sixMonths = "6mo"
     case ytd = "ytd"
     case oneYear = "1y"
+    case twoYears = "2y"
     case fiveYears = "5y"
+    case tenYears = "10y"
+    case max = "max"
 
     var id: String { rawValue }
     var label: String {
         switch self {
+        case .fifteenMinutes: return "15m"
+        case .oneHour: return "1h"
+        case .fourHours: return "4h"
         case .oneDay: return "1D"
         case .fiveDays: return "5D"
         case .oneMonth: return "1M"
@@ -34,7 +43,27 @@ enum ChangeRange: String, CaseIterable, Identifiable {
         case .sixMonths: return "6M"
         case .ytd: return "YTD"
         case .oneYear: return "1Y"
+        case .twoYears: return "2Y"
         case .fiveYears: return "5Y"
+        case .tenYears: return "10Y"
+        case .max: return "Max"
+        }
+    }
+    var intradayLookback: TimeInterval? {
+        switch self {
+        case .fifteenMinutes: return 15 * 60
+        case .oneHour: return 60 * 60
+        case .fourHours: return 4 * 60 * 60
+        default: return nil
+        }
+    }
+    var queryRange: String { intradayLookback != nil ? "1d" : rawValue }
+    var queryInterval: String {
+        if intradayLookback != nil { return "1m" }
+        switch self {
+        case .max: return "1mo"
+        case .fiveYears, .tenYears: return "1wk"
+        default: return "1d"
         }
     }
 }
@@ -45,22 +74,30 @@ struct Quote: Decodable {
     let regularMarketTime: Double
     let regularMarketChangePercent: Double?
     let chartPreviousClose: Double?
+    var rangeChangePercent: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case regularMarketPrice, currency, regularMarketTime, regularMarketChangePercent, chartPreviousClose
+    }
 
     init(
         regularMarketPrice: Double,
         currency: String,
         regularMarketTime: Double,
         regularMarketChangePercent: Double? = nil,
-        chartPreviousClose: Double? = nil
+        chartPreviousClose: Double? = nil,
+        rangeChangePercent: Double? = nil
     ) {
         self.regularMarketPrice = regularMarketPrice
         self.currency = currency
         self.regularMarketTime = regularMarketTime
         self.regularMarketChangePercent = regularMarketChangePercent
         self.chartPreviousClose = chartPreviousClose
+        self.rangeChangePercent = rangeChangePercent
     }
 
     func changePercent(for range: ChangeRange = .oneDay) -> Double? {
+        if let rangeChangePercent, rangeChangePercent.isFinite { return rangeChangePercent }
         if range == .oneDay, let pct = regularMarketChangePercent, pct.isFinite { return pct }
         if let prev = chartPreviousClose, prev.isFinite, prev > 0 {
             return ((regularMarketPrice - prev) / prev) * 100
@@ -70,7 +107,15 @@ struct Quote: Decodable {
 }
 struct ChartResponse: Decodable {
     struct Chart: Decodable {
-        struct Result: Decodable { let meta: Quote }
+        struct Result: Decodable {
+            struct Indicators: Decodable {
+                struct QuoteSeries: Decodable { let close: [Double?]? }
+                let quote: [QuoteSeries]?
+            }
+            let meta: Quote
+            let timestamp: [Double]?
+            let indicators: Indicators?
+        }
         let result: [Result]?
     }
     let chart: Chart
@@ -79,9 +124,30 @@ enum QuoteError: LocalizedError {
     case unavailable
     var errorDescription: String? { "Quote unavailable. Check the symbol and try again." }
 }
-func decodeQuote(_ data: Data) throws -> Quote {
-    guard let quote = try JSONDecoder().decode(ChartResponse.self, from: data).chart.result?.first?.meta,
-          quote.regularMarketPrice.isFinite, quote.regularMarketPrice > 0 else { throw QuoteError.unavailable }
+func decodeQuote(_ data: Data, range: ChangeRange = .oneDay) throws -> Quote {
+    guard let result = try JSONDecoder().decode(ChartResponse.self, from: data).chart.result?.first else {
+        throw QuoteError.unavailable
+    }
+    var quote = result.meta
+    guard quote.regularMarketPrice.isFinite, quote.regularMarketPrice > 0 else { throw QuoteError.unavailable }
+    if let lookback = range.intradayLookback,
+       let timestamps = result.timestamp,
+       let closes = result.indicators?.quote?.first?.close,
+       !timestamps.isEmpty {
+        let count = min(timestamps.count, closes.count)
+        let referenceTime = max(quote.regularMarketTime, timestamps[count - 1])
+        let targetTime = referenceTime - lookback
+        var baseline: Double?
+        for i in stride(from: count - 1, through: 0, by: -1) {
+            if let close = closes[i], close.isFinite, close > 0 {
+                baseline = close
+                if timestamps[i] <= targetTime { break }
+            }
+        }
+        if let baseline, baseline > 0 {
+            quote.rangeChangePercent = ((quote.regularMarketPrice - baseline) / baseline) * 100
+        }
+    }
     return quote
 }
 func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
@@ -103,6 +169,14 @@ func priceText(_ quote: Quote, significantDigits: Int = 3) -> String {
 func changePercentText(_ percent: Double) -> String {
     guard percent.isFinite else { return "0.0%" }
     if abs(percent) < 0.05 { return "0.0%" }
+    let sign = percent > 0 ? "+" : "-"
+    let magnitude = abs(percent)
+    if magnitude >= 10_000 {
+        return String(format: "%@%.0fK%%", sign, magnitude / 1000)
+    }
+    if magnitude >= 1_000 {
+        return String(format: "%@%.0f%%", sign, magnitude)
+    }
     return String(format: "%+.1f%%", percent)
 }
 
@@ -115,7 +189,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
 
 @MainActor final class Store: ObservableObject {
     static let rotationOptions: [TimeInterval] = [0.5, 1, 1.5, 2, 3, 5, 10, 15, 30, 60]
-    static let refreshOptions: [TimeInterval] = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 900, 1800, 3600]
+    static let refreshOptions: [TimeInterval] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 900, 1800, 3600]
     @Published var assets: [Asset] = []
     @Published var quotes: [UUID: Quote] = [:]
     @Published var errors: [UUID: String] = [:]
@@ -326,19 +400,22 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         guard !refreshing else { return }
         refreshing = true; rebuild()
         let snapshot = assets
-        let rangeParam = showPercentChange ? changeRange.rawValue : ChangeRange.oneDay.rawValue
+        let activeRange = showPercentChange ? changeRange : .oneDay
         await withTaskGroup(of: (UUID, Quote?, String?).self) { group in
             for asset in snapshot {
                 group.addTask {
                     do {
                         var parts = URLComponents(string: "https://query1.finance.yahoo.com/v8/finance/chart/")!
                         parts.path += asset.query
-                        parts.queryItems = [.init(name: "interval", value: "1d"), .init(name: "range", value: rangeParam)]
+                        parts.queryItems = [
+                            .init(name: "interval", value: activeRange.queryInterval),
+                            .init(name: "range", value: activeRange.queryRange)
+                        ]
                         var request = URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
                         let (data, response) = try await URLSession.shared.data(for: request)
                         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw QuoteError.unavailable }
-                        return (asset.id, try decodeQuote(data), nil)
+                        return (asset.id, try decodeQuote(data, range: activeRange), nil)
                     } catch { return (asset.id, nil, error.localizedDescription) }
                 }
             }
@@ -349,8 +426,8 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         }
         refreshing = false; rebuild()
         // Re-fetch if an asset was added or the % change range changed while this request was in flight.
-        let latestRange = showPercentChange ? changeRange.rawValue : ChangeRange.oneDay.rawValue
-        if latestRange != rangeParam || assets.contains(where: { asset in !snapshot.contains(where: { $0.id == asset.id }) }) {
+        let latestRange = showPercentChange ? changeRange : .oneDay
+        if latestRange != activeRange || assets.contains(where: { asset in !snapshot.contains(where: { $0.id == asset.id }) }) {
             await refresh()
         }
     }
