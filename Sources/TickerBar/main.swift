@@ -69,13 +69,22 @@ func priceText(_ quote: Quote) -> String {
     var timer: Timer?
     var showSettings: (() -> Void)?
     init() {
-        if let data = UserDefaults.standard.data(forKey: "assets"), let saved = try? JSONDecoder().decode([Asset].self, from: data), !saved.isEmpty { assets = saved }
-        else { assets = [Asset()] }
+        let initialLaunch: Bool
+        if let data = UserDefaults.standard.data(forKey: "assets"), let saved = try? JSONDecoder().decode([Asset].self, from: data), !saved.isEmpty {
+            assets = saved
+            initialLaunch = false
+        } else {
+            assets = [Asset()]
+            initialLaunch = true
+        }
         rebuild()
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in await self?.refresh() } }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
         Task { await refresh() }
+        if initialLaunch, let first = assets.first {
+            Task { await fetchIcon(first, silent: true) }
+        }
     }
     @objc func wake() { Task { await refresh() } }
     @objc func appDidBecomeActive() { refreshLoginStatus() }
@@ -97,9 +106,11 @@ func priceText(_ quote: Quote) -> String {
         let clean = symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !clean.isEmpty, clean.count <= 24, clean.range(of: "^[A-Z0-9.^=\\-]+$", options: .regularExpression) != nil else { return }
         guard !assets.contains(where: { $0.symbol == clean && $0.crypto == crypto }) else { return }
-        assets.append(Asset(symbol: clean, crypto: crypto))
+        let asset = Asset(symbol: clean, crypto: crypto)
+        assets.append(asset)
         save()
         Task { await refresh() }
+        Task { await fetchIcon(asset, silent: true) }
     }
     func remove(_ id: UUID) {
         guard assets.count > 1 else { return }
@@ -194,25 +205,30 @@ func priceText(_ quote: Quote) -> String {
         }
         change(id) { $0.icon = png }; iconMessage[id] = nil
     }
-    func fetchIcon(_ asset: Asset) async {
+    static func iconURL(for asset: Asset) -> URL? {
+        let rawName = asset.crypto ? asset.symbol.lowercased() : asset.symbol
+        guard let encoded = rawName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+        if asset.crypto {
+            return URL(string: "https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/128/color/\(encoded).png")
+        }
+        // Financial Modeling Prep's public symbol images; unsupported symbols return an error.
+        return URL(string: "https://financialmodelingprep.com/image-stock/\(encoded).png")
+    }
+    func fetchIcon(_ asset: Asset, silent: Bool = false) async {
         guard !fetchingIcons.contains(asset.id) else { return }
         fetchingIcons.insert(asset.id); iconMessage[asset.id] = nil
         defer { fetchingIcons.remove(asset.id) }
         do {
-            let url: URL
-            if asset.crypto {
-                url = URL(string: "https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/128/color/\(asset.symbol.lowercased()).png")!
-            } else {
-                // Financial Modeling Prep's public symbol images; unsupported symbols return an error.
-                url = URL(string: "https://financialmodelingprep.com/image-stock/\(asset.symbol).png")!
-            }
+            guard let url = Self.iconURL(for: asset) else { throw QuoteError.unavailable }
             var request = URLRequest(url: url, timeoutInterval: 20)
             request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw QuoteError.unavailable }
+            if silent, assets.first(where: { $0.id == asset.id })?.icon != nil { return }
             try installIcon(data, for: asset.id)
-
-        } catch { iconMessage[asset.id] = "No icon found. You can choose a PNG instead." }
+        } catch {
+            if !silent { iconMessage[asset.id] = "No icon found. You can choose a PNG instead." }
+        }
     }
     func setLogin(_ enabled: Bool) {
         do {

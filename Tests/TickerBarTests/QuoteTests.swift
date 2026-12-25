@@ -182,4 +182,19 @@ final class QuoteTests: XCTestCase {
         XCTAssertNil(view.outgoingLayer.animation(forKey: "dissolveOut"))
         XCTAssertNil(view.currentLayer.animation(forKey: "dissolveIn"))
     }
+
+    @MainActor func testIconURLHandlesCryptoStocksAndSpecialSymbols() {
+        XCTAssertEqual(
+            Store.iconURL(for: Asset(symbol: "XMR", crypto: true))?.absoluteString,
+            "https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/128/color/xmr.png"
+        )
+        XCTAssertEqual(
+            Store.iconURL(for: Asset(symbol: "AAPL", crypto: false))?.absoluteString,
+            "https://financialmodelingprep.com/image-stock/AAPL.png"
+        )
+        XCTAssertEqual(
+            Store.iconURL(for: Asset(symbol: "^GSPC", crypto: false))?.absoluteString,
+            "https://financialmodelingprep.com/image-stock/%5EGSPC.png"
+        )
+    }
 }
