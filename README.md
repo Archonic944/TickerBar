@@ -2,7 +2,7 @@
 
 **A native macOS 14+ app that displays 1+ stock/crypto prices on your menu bar.**
 
-The prices cycle at a configurable speed, and are auto-refreshed from Yahoo Finance.
+Stock/crypto prices cycle at a configurable speed, and are auto-refreshed from Yahoo Finance.
 
 ## Features
 
