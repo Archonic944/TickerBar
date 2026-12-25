@@ -4,6 +4,9 @@
 
 Stock/crypto prices cycle at a configurable speed, and are auto-refreshed from Yahoo Finance.
 
+<img width="430" height="85" alt="Recording of TickerBar in action" src="https://github.com/user-attachments/assets/53a1f45a-4f01-4731-a176-f9f497e918fb" />
+
+
 ## Features
 
 - Supports any stock or cryptocurrency available on Yahoo Finance
