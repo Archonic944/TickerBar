@@ -14,6 +14,31 @@ struct Asset: Codable, Identifiable, Hashable {
     var displayedIconSize: Double { min(22, max(8, iconSize ?? 16)) }
     var query: String { crypto ? "\(symbol)-USD" : symbol }
 }
+enum ChangeRange: String, CaseIterable, Identifiable {
+    case oneDay = "1d"
+    case fiveDays = "5d"
+    case oneMonth = "1mo"
+    case threeMonths = "3mo"
+    case sixMonths = "6mo"
+    case ytd = "ytd"
+    case oneYear = "1y"
+    case fiveYears = "5y"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .oneDay: return "1D"
+        case .fiveDays: return "5D"
+        case .oneMonth: return "1M"
+        case .threeMonths: return "3M"
+        case .sixMonths: return "6M"
+        case .ytd: return "YTD"
+        case .oneYear: return "1Y"
+        case .fiveYears: return "5Y"
+        }
+    }
+}
+
 struct Quote: Decodable {
     let regularMarketPrice: Double
     let currency: String
@@ -35,8 +60,8 @@ struct Quote: Decodable {
         self.chartPreviousClose = chartPreviousClose
     }
 
-    var changePercent: Double? {
-        if let pct = regularMarketChangePercent, pct.isFinite { return pct }
+    func changePercent(for range: ChangeRange = .oneDay) -> Double? {
+        if range == .oneDay, let pct = regularMarketChangePercent, pct.isFinite { return pct }
         if let prev = chartPreviousClose, prev.isFinite, prev > 0 {
             return ((regularMarketPrice - prev) / prev) * 100
         }
@@ -101,6 +126,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
     @Published var rotationInterval: TimeInterval
     @Published var refreshInterval: TimeInterval
     @Published var showPercentChange: Bool
+    @Published var changeRange: ChangeRange
     @Published var login = SMAppService.mainApp.status == .enabled
     @Published var loginRequiresApproval = SMAppService.mainApp.status == .requiresApproval
     @Published var loginError: String?
@@ -121,6 +147,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         let savedRefresh = UserDefaults.standard.double(forKey: "refreshInterval")
         refreshInterval = Self.refreshOptions.contains(savedRefresh) ? savedRefresh : 60
         showPercentChange = UserDefaults.standard.bool(forKey: "showPercentChange")
+        changeRange = UserDefaults.standard.string(forKey: "changeRange").flatMap(ChangeRange.init(rawValue:)) ?? .oneDay
 
         let initialLaunch: Bool
         if let data = UserDefaults.standard.data(forKey: "assets"), let saved = try? JSONDecoder().decode([Asset].self, from: data), !saved.isEmpty {
@@ -172,9 +199,19 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         showPercentChange = enabled
         UserDefaults.standard.set(enabled, forKey: "showPercentChange")
         rebuild()
+        if enabled && changeRange != .oneDay {
+            Task { await refresh() }
+        }
+    }
+    func setChangeRange(_ range: ChangeRange) {
+        guard range != changeRange else { return }
+        changeRange = range
+        UserDefaults.standard.set(range.rawValue, forKey: "changeRange")
+        rebuild()
+        Task { await refresh() }
     }
     func resetSettings() {
-        for key in ["significantDigits", "rotationInterval", "refreshInterval", "showPercentChange"] {
+        for key in ["significantDigits", "rotationInterval", "refreshInterval", "showPercentChange", "changeRange"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
@@ -185,6 +222,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         rotationInterval = MenuBarView.Transition.rotationInterval
         refreshInterval = 60
         showPercentChange = false
+        changeRange = .oneDay
         rebuild()
         scheduleRefreshTimer()
     }
@@ -253,7 +291,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
                 asset: asset,
                 price: formattedPrice(for: asset.id),
                 failed: errors[asset.id] != nil,
-                changePercent: showPercentChange ? quotes[asset.id]?.changePercent : nil
+                changePercent: showPercentChange ? quotes[asset.id]?.changePercent(for: changeRange) : nil
             )
         }
         let width = view.requiredWidth
@@ -264,7 +302,7 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         if view.frame != targetFrame { view.frame = targetFrame }
         let menu = NSMenu()
         for asset in assets {
-            let changeSuffix = showPercentChange ? (quotes[asset.id]?.changePercent.map { " (\(changePercentText($0)))" } ?? "") : ""
+            let changeSuffix = showPercentChange ? (quotes[asset.id]?.changePercent(for: changeRange).map { " (\(changePercentText($0)) \(changeRange.label))" } ?? "") : ""
             menu.addItem(withTitle: "\(asset.query) · \(formattedPrice(for: asset.id))\(changeSuffix)", action: nil, keyEquivalent: "")
             if let quote = quotes[asset.id] {
                 menu.addItem(withTitle: "Quote: \(Date(timeIntervalSince1970: quote.regularMarketTime).formatted(date: .abbreviated, time: .standard))", action: nil, keyEquivalent: "")
@@ -288,13 +326,14 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
         guard !refreshing else { return }
         refreshing = true; rebuild()
         let snapshot = assets
+        let rangeParam = showPercentChange ? changeRange.rawValue : ChangeRange.oneDay.rawValue
         await withTaskGroup(of: (UUID, Quote?, String?).self) { group in
             for asset in snapshot {
                 group.addTask {
                     do {
                         var parts = URLComponents(string: "https://query1.finance.yahoo.com/v8/finance/chart/")!
                         parts.path += asset.query
-                        parts.queryItems = [.init(name: "interval", value: "1d"), .init(name: "range", value: "1d")]
+                        parts.queryItems = [.init(name: "interval", value: "1d"), .init(name: "range", value: rangeParam)]
                         var request = URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
                         let (data, response) = try await URLSession.shared.data(for: request)
@@ -309,8 +348,11 @@ func intervalLabel(_ seconds: TimeInterval) -> String {
             }
         }
         refreshing = false; rebuild()
-        // An asset added during a request should also get its first quote.
-        if assets.contains(where: { asset in !snapshot.contains(where: { $0.id == asset.id }) }) { await refresh() }
+        // Re-fetch if an asset was added or the % change range changed while this request was in flight.
+        let latestRange = showPercentChange ? changeRange.rawValue : ChangeRange.oneDay.rawValue
+        if latestRange != rangeParam || assets.contains(where: { asset in !snapshot.contains(where: { $0.id == asset.id }) }) {
+            await refresh()
+        }
     }
     func chooseIcon(_ asset: Asset) {
         let panel = NSOpenPanel()
@@ -459,8 +501,21 @@ struct SettingsView: View {
                     }.labelsHidden().frame(width: 76)
                 }
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 Toggle("Show % change", isOn: Binding(get: { store.showPercentChange }, set: store.setShowPercentChange))
+                if store.showPercentChange {
+                    HStack(spacing: 6) {
+                        Text("Since when?")
+                        Picker("Since when?", selection: Binding(get: { store.changeRange }, set: store.setChangeRange)) {
+                            ForEach(ChangeRange.allCases) { range in
+                                Text(range.label).tag(range)
+                            }
+                        }.labelsHidden().frame(width: 72)
+                    }
+                }
+                Spacer()
+            }
+            HStack(spacing: 12) {
                 Toggle("Open at login", isOn: Binding(get: { store.login }, set: store.setLogin))
                 if store.loginRequiresApproval {
                     Button("Open Login Items…") { store.openLoginItemsSettings() }.controlSize(.small)
@@ -476,7 +531,7 @@ struct SettingsView: View {
             }
             Text("Yahoo Finance · Stock quotes may be delayed")
                 .font(.caption).foregroundStyle(.secondary)
-        }.padding(22).frame(width: 610, height: 540)
+        }.padding(22).frame(width: 610, height: 570)
             .alert("Reset settings?", isPresented: $confirmReset) {
                 Button("Cancel", role: .cancel) {}
                 Button("Reset", role: .destructive) { store.resetSettings() }
@@ -504,7 +559,7 @@ struct SettingsView: View {
     func openSettings() {
         store.refreshLoginStatus()
         if window == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 540), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: 570), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "TickerBar Settings"
             window.contentView = NSHostingView(rootView: SettingsView(store: store))
             window.isReleasedWhenClosed = false
